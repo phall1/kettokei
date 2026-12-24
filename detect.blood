@@ -1,0 +1,137 @@
+/// Filename, extension, and shebang detection. Extension keys are big-endian packed bytes.
+namespace kettokei
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b | 32u8 } else { b }
+}
+
+fn eq_ignore_bytes(leaf: [u8], lit: str) -> bool {
+    if leaf.len != lit.len() { return false }
+    std.bytes.eq_ignore_ascii_case(leaf, 0, leaf.len, lit)
+}
+
+fn starts_ignore(leaf: [u8], lit: str) -> bool {
+    if leaf.len < lit.len() { return false }
+    std.bytes.eq_ignore_ascii_case(leaf, 0, lit.len(), lit)
+}
+
+fn pack_ext(leaf: [u8], from: u64, to: u64) -> u64 {
+    let key = 0u64
+    let i = from
+    while i < to {
+        key = (key << 8) | ascii_lower(leaf[i]).to_u64()
+        i = i + 1
+    }
+    key
+}
+
+fn find_ext_key(key: u64) -> Option<u16> {
+    let lo = 0u64
+    let hi = EXTS.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let row = EXTS[mid]
+        if row.key == key { return .Some(row.id) }
+        if row.key < key { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+fn last_dot(leaf: [u8]) -> u64 {
+    let i = leaf.len
+    while i > 0 {
+        i = i - 1
+        if leaf[i] == '.' { return i }
+    }
+    leaf.len
+}
+
+fn by_suffix(leaf: [u8]) -> Option<u16> {
+    let i = 0u64
+    while i < SUFFIXES.len {
+        let suf = SUFFIXES[i].suffix
+        if leaf.len >= suf.len() && std.bytes.eq_ignore_ascii_case(leaf, leaf.len - suf.len(), leaf.len, suf) {
+            return .Some(SUFFIXES[i].id)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn by_filename(leaf: [u8]) -> Option<u16> {
+    let i = 0u64
+    while i < NAMES.len {
+        if eq_ignore_bytes(leaf, NAMES[i].name) { return .Some(NAMES[i].id) }
+        i = i + 1
+    }
+    .None
+}
+
+fn by_extension(leaf: [u8]) -> Option<u16> {
+    let dot = last_dot(leaf)
+    if dot == 0 || dot + 1 >= leaf.len { return .None }
+    let elen = leaf.len - dot - 1
+    if elen <= 8 {
+        return find_ext_key(pack_ext(leaf, dot + 1, leaf.len))
+    }
+    let i = 0u64
+    while i < LONG_EXTS.len {
+        if eq_ignore_bytes(leaf[dot + 1..], LONG_EXTS[i].ext) { return .Some(LONG_EXTS[i].id) }
+        i = i + 1
+    }
+    .None
+}
+
+fn dockerfile(leaf: [u8]) -> bool {
+    eq_ignore_bytes(leaf, "dockerfile")
+        || eq_ignore_bytes(leaf, "containerfile")
+        || starts_ignore(leaf, "dockerfile.")
+        || starts_ignore(leaf, "containerfile.")
+}
+
+/// Language of a path leaf, before shebang fallback.
+pub fn detect_leaf(leaf: [u8]) -> Option<u16> {
+    if leaf.len == 0 { return .None }
+    if by_suffix(leaf) is .Some(id) { return .Some(id) }
+    if by_filename(leaf) is .Some(id) { return .Some(id) }
+    if dockerfile(leaf) {
+        if lang_named("Dockerfile") is .Some(id) { return .Some(id) }
+    }
+    by_extension(leaf)
+}
+
+fn shebang_env(line: str) -> Option<u16> {
+    let marker = "#!/usr/bin/env "
+    if !line.starts_with(marker) && !line.starts_with("#!/bin/env ") { return .None }
+    let rest = if line.starts_with(marker) { line[marker.len()..] } else { line[10..] }
+    let word = rest.trim()
+    let cut = word.len()
+    let i = 0u64
+    while i < word.len() {
+        let b = word.byte(i)
+        if b == ' ' || b == '\t' { cut = i; break }
+        i = i + 1
+    }
+    let name = word[0..cut]
+    let j = 0u64
+    while j < ENVS.len {
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), ENVS[j].name) { return .Some(ENVS[j].id) }
+        j = j + 1
+    }
+    .None
+}
+
+/// Language from a leading shebang, if the leaf did not already name one.
+pub fn detect_shebang(head: [u8]) -> Option<u16> {
+    if head.len < 2 || head[0] != '#' || head[1] != '!' { return .None }
+    let nl = 0u64
+    while nl < head.len && head[nl] != '\n' && nl < 256 { nl = nl + 1 }
+    let line = std.text.from_utf8_slice(head[0..nl]) ?? ""
+    if shebang_env(line) is .Some(id) { return .Some(id) }
+    let i = 0u64
+    while i < SHEBANGS.len {
+        if line.starts_with(SHEBANGS[i].prefix) { return .Some(SHEBANGS[i].id) }
+        i = i + 1
+    }
+    .None
+}

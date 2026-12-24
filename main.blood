@@ -1,0 +1,215 @@
+/// kettokei: a code counter. Faster to read than a spreadsheet, harder to lie to than a guess.
+namespace kettokei
+
+@derive(cli.Command)
+struct Cli {
+    @cli.Command(short: "j", last_wins: true, default: "0", value_name: "N", help: "workers (0 = auto, 1 = serial, max 32)")
+    threads: u64,
+    @cli.Command(short: "H", help: "include hidden files")
+    hidden: bool,
+    @cli.Command(help: "do not read .gitignore, .ignore, or .kettokeignore")
+    no_ignore: bool,
+    @cli.Command(help: "leave generated files out of the totals")
+    no_generated: bool,
+    @cli.Command(short: "e", value_name: "GLOB", help: "skip paths matching GLOB (repeatable)")
+    exclude: Vec<str>,
+    @cli.Command(short: "t", long: "type", value_name: "LANG", help: "only these languages, comma-separated")
+    types: Vec<str>,
+    @cli.Command(last_wins: true, value_name: "KEY", help: "code|files|lines|comments|docs|blanks|bytes|name")
+    sort: Option<str>,
+    @cli.Command(short: "f", help: "show per-file counts")
+    files: bool,
+    @cli.Command(value_name: "N", default: "0", help: "show the N largest files by code")
+    top: u64,
+    @cli.Command(help: "JSON on stdout")
+    json: bool,
+    @cli.Command(help: "CSV on stdout")
+    csv: bool,
+    @cli.Command(help: "Markdown table on stdout")
+    md: bool,
+    @cli.Command(help: "table without rules")
+    compact: bool,
+    @cli.Command(help: "one summary line")
+    brief: bool,
+    @cli.Command(help: "count docstrings as code, like tokei")
+    compat: bool,
+    @cli.Command(short: "v", help: "mention files that were not counted")
+    verbose: bool,
+    @cli.Command(short: "l", help: "list languages and extensions")
+    languages: bool,
+    @cli.Command(positional: true, value_name: "PATH", help: "files or directories (default: .)")
+    paths: Vec<str>,
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+fn usage() -> str {
+    let spec = cli.root("kettokei", "kettokei ${VERSION} — count code, comments, docs, and blanks")
+    cli.Command.spec<Cli>(mut spec, cli.ROOT_CMD)
+    cli.help(cli.with_version(move spec, "kettokei ${VERSION}"), cli.ROOT_CMD, cli.HelpLevel.Long)
+}
+
+fn list_languages() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("kettokei ${VERSION} counts ${LANG_COUNT} languages\n")
+    let i = 0u64
+    while i < LANG_COUNT {
+        let lang = LANGS[i]
+        out.push_str(lang.name)
+        if !lang.exts.is_empty() {
+            out.push_str("  .")
+            out.push_str(lang.exts.replace(",", " ."))
+        }
+        out.push_byte('\n')
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+fn wanted(types: Vec<str>, name: str, exts: str) -> bool {
+    if types.len() == 0 { return true }
+    for raw in types {
+        for part in raw.split(",") {
+            let tok = part.trim()
+            if tok.is_empty() { continue }
+            let bare = if tok.starts_with(".") { tok[1..].clone() } else { tok.clone() }
+            if std.bytes.eq_ignore_ascii_case(bare, 0, bare.len(), name) { return true }
+            if csv_has_type(exts, bare) { return true }
+        }
+    }
+    false
+}
+
+fn csv_has_type(csv: str, token: str) -> bool {
+    let s = 0u64
+    let i = 0u64
+    while i <= csv.len() {
+        if i == csv.len() || csv.byte(i) == ',' {
+            if i > s && std.bytes.eq_ignore_ascii_case(csv, s, i, token) { return true }
+            s = i + 1
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn filter_rows(move rows: Vec<LangRow>, types: Vec<str>) -> Vec<LangRow> {
+    if types.len() == 0 { return move rows }
+    let out: Vec<LangRow> = []
+    for row in move rows {
+        let name = row.name.clone()
+        let id = lang_named(name) ?? 0
+        if wanted(types, name, LANGS[id.to_u64()].exts) { out.push(move row) }
+    }
+    out
+}
+
+fn apply_top(mut files: Vec<FileRow>, top: u64, sort: SortKey) {
+    if top == 0 || files.len() <= top { return }
+    sort_files(mut files, sort)
+    while files.len() > top {
+        let _ = try { files.pop()? } catch { NotFound { .. } => break }
+    }
+}
+
+fn execute(move c: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    if c.languages {
+        return write_out(list_languages())
+    }
+    let started = std.sys.Clock.now()
+    let mode = if c.compat { DocMode.Tokei } else { DocMode.Split }
+    let workers = if c.threads == 0 { std.os.cpu_count() } else { c.threads }
+    let req = Request {
+        roots: c.paths,
+        excludes: c.exclude,
+        hidden: c.hidden,
+        no_ignore: c.no_ignore,
+        workers: workers,
+        keep_files: c.files || c.top > 0,
+        mode: mode,
+        skip_generated: c.no_generated,
+    }
+    let outcome = collect(move req)
+    for err in outcome.errors { std.sys.Stdio.eprintln("kettokei: $err") }
+    let sort = match c.sort {
+        .Some(s) => parse_sort(s) ?? SortKey.Code,
+        .None => SortKey.Code,
+    }
+    let rows = filter_rows(move outcome.rows, c.types)
+    let total_files = 0u64
+    let total = Stats.zero()
+    for row in rows {
+        total_files = total_files + row.files
+        total.add(row.stats)
+    }
+    sort_langs(mut rows, sort)
+    let files = outcome.files
+    if c.top > 0 { apply_top(mut files, c.top, sort) }
+    let elapsed = (std.sys.Clock.now() - started) / 1000000
+    let view = View {
+        files: c.files || c.top > 0,
+        compact: c.compact,
+        brief: c.brief,
+        elapsed_ms: elapsed,
+        workers: if workers > 32 { 32 } else { workers },
+        generated_files: outcome.generated_files,
+        generated_code: outcome.generated_code,
+        skipped_generated: c.no_generated,
+    }
+    let out = std.bytes.Bytes.new()
+    if c.json { render_json(rows, files, total_files, total, view, view.files, mut out) }
+    else if c.csv { render_csv(rows, total_files, total, mut out) }
+    else if c.md { render_md(rows, total_files, total, view, mut out) }
+    else { render_table(rows, files, total_files, total, view, mut out) }
+    if c.verbose && outcome.binaries > 0 {
+        std.sys.Stdio.eprintln("kettokei: skipped ${outcome.binaries} binary files")
+    }
+    write_out_bytes(out.view_of())
+}
+
+fn write_out(s: str) -> u8 needs { std.sys.Stdio } { write_out_bytes(s) }
+
+fn write_out_bytes(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("kettokei: stdout: $kind")
+            2
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Argv, std.os.Libc, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        if has_flag(args, "-V") || has_flag(args, "--version") {
+            return write_out("kettokei ${VERSION}\n")
+        }
+        if args.len() > 0 && (args[0] == "update" || args[0] == "self-update") {
+            let check = args.len() > 1 && (args[1] == "--check" || args[1] == "-n")
+            return run_update(check)
+        }
+        try {
+            let c = cli.parse<Cli>(args)?
+            execute(move c)
+        } catch {
+            cli.Usage { kind, message, .. } => match kind {
+                .Version => write_out("kettokei ${VERSION}\n"),
+                .Help { .. } => write_out(usage()),
+                .Completion { .. } => write_out(message),
+                .Error { .. } => {
+                    std.sys.Stdio.eprintln(message.trim_end())
+                    2
+                },
+            },
+        }
+    }
+}

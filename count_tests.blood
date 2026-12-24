@@ -1,0 +1,103 @@
+namespace kettokei
+
+fn rust_id() -> u16 { lang_named("Rust") ?? 0 }
+fn py_id() -> u16 { lang_named("Python") ?? 0 }
+fn hs_id() -> u16 { lang_named("Haskell") ?? 0 }
+fn md_id() -> u16 { lang_named("Markdown") ?? 0 }
+
+fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "empty file is zero lines" {
+    let t = tally(bytes_of("").view_of(), rust_id(), DocMode.Split)
+    assert !t.binary
+    assert t.stats.lines == 0
+}
+
+test "rust code comment blank and doc stay apart" {
+    let src = "/// docs\n// note\n\nfn main() {}\n"
+    let t = tally(bytes_of(src).view_of(), rust_id(), DocMode.Split)
+    assert t.stats.docs == 1
+    assert t.stats.comments == 1
+    assert t.stats.blanks == 1
+    assert t.stats.code == 1
+    assert t.stats.lines == 4
+}
+
+test "comment inside a string is code" {
+    let src = "let s = \"// not a comment\"\n"
+    let t = tally(bytes_of(src).view_of(), rust_id(), DocMode.Split)
+    assert t.stats.code == 1
+    assert t.stats.comments == 0
+}
+
+test "nested rust block comment is one comment line" {
+    let src = "/* outer /* inner */ still */\ncode\n"
+    let t = tally(bytes_of(src).view_of(), rust_id(), DocMode.Split)
+    assert t.stats.comments == 1
+    assert t.stats.code == 1
+}
+
+test "raw string keeps slashes as code" {
+    let src = "let s = r#\" // not \"#\n"
+    let t = tally(bytes_of(src).view_of(), rust_id(), DocMode.Split)
+    assert t.stats.code == 1
+    assert t.stats.comments == 0
+}
+
+test "python docstring is docs unless tokei compat" {
+    let src = "\"\"\"doc\"\"\"\nx = 1\n"
+    let split = tally(bytes_of(src).view_of(), py_id(), DocMode.Split)
+    let compat = tally(bytes_of(src).view_of(), py_id(), DocMode.Tokei)
+    assert split.stats.docs == 1
+    assert split.stats.code == 1
+    assert compat.stats.docs == 0
+    assert compat.stats.code == 2
+}
+
+test "haskell line and nested block comments" {
+    let src = "-- note\n{- a {- b -} c -}\ncode\n"
+    let t = tally(bytes_of(src).view_of(), hs_id(), DocMode.Split)
+    assert t.stats.comments == 2
+    assert t.stats.code == 1
+}
+
+test "nul byte is binary" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("fn x() {}\n")
+    raw.push_byte(0)
+    let t = tally(raw.view_of(), rust_id(), DocMode.Split)
+    assert t.binary
+    assert t.stats.lines == 0
+}
+
+test "markdown fence is attributed to the inner language" {
+    let src = "# Title\n\n```rust\nfn main() {}\n```\n"
+    let t = tally(bytes_of(src).view_of(), md_id(), DocMode.Split)
+    assert t.stats.comments >= 1
+    assert t.extra.len() == 1
+    assert t.extra[0].stats.code == 1
+}
+
+test "generated marker is noticed" {
+    let src = "// @generated\nfn main() {}\n"
+    let t = tally(bytes_of(src).view_of(), rust_id(), DocMode.Split)
+    assert t.generated
+    assert t.stats.code == 1
+}
+
+test "leaf detection knows blood rust and makefile" {
+    assert detect_leaf(b"main.blood") == lang_named("Blood")
+    assert detect_leaf(b"lib.rs") == lang_named("Rust")
+    assert detect_leaf(b"Makefile") == lang_named("Makefile")
+    assert detect_leaf(b"Dockerfile.dev") == lang_named("Dockerfile")
+}
+
+test "shebang env selects python" {
+    let head = b"#!/usr/bin/env python3\nprint(1)\n"
+    assert detect_shebang(head) == lang_named("Python")
+}
+
+test "more languages than tokei's published list" {
+    assert LANG_COUNT >= 250
+    assert lang_named("Blood") is .Some
+}

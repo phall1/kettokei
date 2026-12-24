@@ -1,0 +1,246 @@
+/// Walk a tree, then count files. The walk is serial; reading and scanning run in parallel.
+namespace kettokei
+
+pub struct Job { path: str, lang: u16 }
+
+struct Bucket { files: u64, stats: Stats, generated_files: u64, generated_code: u64 }
+
+pub struct Outcome {
+    pub rows: Vec<LangRow>,
+    pub files: Vec<FileRow>,
+    pub errors: Vec<str>,
+    pub total_files: u64,
+    pub total: Stats,
+    pub generated_files: u64,
+    pub generated_code: u64,
+    pub binaries: u64,
+}
+
+fn Bucket.zero() -> Bucket {
+    Bucket { files: 0, stats: Stats.zero(), generated_files: 0, generated_code: 0 }
+}
+
+fn buckets() -> Vec<Bucket> {
+    let out: Vec<Bucket> = []
+    let i = 0u64
+    while i < LANG_COUNT {
+        out.push(Bucket.zero())
+        i = i + 1
+    }
+    out
+}
+
+struct Part {
+    buckets: Vec<Bucket>,
+    files: Vec<FileRow>,
+    errors: Vec<str>,
+    binaries: u64,
+}
+
+fn Part.empty() -> Part {
+    Part { buckets: buckets(), files: [], errors: [], binaries: 0 }
+}
+
+fn record(mut part: Part, lang: u16, path: str, tally: Tally, keep: bool, skip_gen: bool) {
+    if tally.binary {
+        part.binaries = part.binaries + 1
+        return
+    }
+    if tally.generated && skip_gen {
+        let b = part.buckets[lang.to_u64()]
+        b.generated_files = b.generated_files + 1
+        b.generated_code = b.generated_code + tally.stats.code
+        part.buckets[lang.to_u64()] = b
+        return
+    }
+    add_tally(mut part, lang, path, tally.stats, tally.generated, keep)
+    let i = 0u64
+    while i < tally.extra.len() {
+        let e = tally.extra[i]
+        add_tally(mut part, e.lang, path, e.stats, false, false)
+        i = i + 1
+    }
+}
+
+fn add_tally(mut part: Part, lang: u16, path: str, stats: Stats, generated: bool, keep: bool) {
+    let b = part.buckets[lang.to_u64()]
+    b.files = b.files + 1
+    b.stats.add(stats)
+    if generated {
+        b.generated_files = b.generated_files + 1
+        b.generated_code = b.generated_code + stats.code
+    }
+    part.buckets[lang.to_u64()] = b
+    if keep { part.files.push(FileRow { path: path.clone(), lang, stats }) }
+}
+
+fn count_path(path: str, lang: u16, mode: DocMode) -> Tally needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return Tally { binary: false, generated: false, lang, stats: Stats.zero(), extra: [] } }
+    let id = if lang == LANG_UNKNOWN {
+        detect_shebang(bytes.view_of()) ?? LANG_UNKNOWN
+    } else {
+        lang
+    }
+    if id == LANG_UNKNOWN {
+        return Tally { binary: false, generated: false, lang, stats: Stats.zero(), extra: [] }
+    }
+    tally(bytes.view_of(), id, mode)
+}
+
+fn count_job(job: Job, keep: bool, mode: DocMode, skip_gen: bool, mut part: Part) needs { std.sys.Fs } {
+    let got = try { std.sys.Fs.read(job.path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            part.errors.push("${job.path}: $kind")
+            return
+        },
+    }
+    let id = if job.lang == LANG_UNKNOWN { detect_shebang(got.view_of()) ?? LANG_UNKNOWN } else { job.lang }
+    if id == LANG_UNKNOWN { return }
+    let result = tally(got.view_of(), id, mode)
+    record(mut part, id, job.path, result, keep, skip_gen)
+}
+
+fn count_serial(move jobs: Vec<Job>, keep: bool, mode: DocMode, skip_gen: bool) -> Part needs { std.sys.Fs } {
+    let part = Part.empty()
+    for job in move jobs { count_job(job, keep, mode, skip_gen, mut part) }
+    part
+}
+
+fn drain(ch: std.sync.Channel<Job>, keep: bool, mode: DocMode, skip_gen: bool) -> Part needs { std.sys.Fs } {
+    let part = Part.empty()
+    loop {
+        let job = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        count_job(job, keep, mode, skip_gen, mut part)
+    }
+    part
+}
+
+fn merge(mut into: Part, move other: Part) {
+    let i = 0u64
+    while i < LANG_COUNT {
+        let b = into.buckets[i]
+        let o = other.buckets[i]
+        b.files = b.files + o.files
+        b.stats.add(o.stats)
+        b.generated_files = b.generated_files + o.generated_files
+        b.generated_code = b.generated_code + o.generated_code
+        into.buckets[i] = b
+        i = i + 1
+    }
+    into.binaries = into.binaries + other.binaries
+    for row in move other.files { into.files.push(move row) }
+    for err in move other.errors { into.errors.push(move err) }
+}
+
+fn count_jobs(move jobs: Vec<Job>, workers: u64, keep: bool, mode: DocMode, skip_gen: bool) -> Part needs { std.sys.Fs, std.tasks.Tasks } {
+    if workers <= 1 || jobs.len() < 2 { return count_serial(move jobs, keep, mode, skip_gen) }
+    let ch = std.sync.Channel.unbounded<Job>()
+    for job in move jobs {
+        let _ = ch.send(move job)
+    }
+    std.sync.Channel.close(ch)
+    let parts = std.tasks.run_workers(workers, |_k: u64| -> Part { drain(ch, keep, mode, skip_gen) })
+    std.sync.Channel.release(move ch)
+    let acc = Part.empty()
+    for part in move parts { merge(mut acc, move part) }
+    acc
+}
+
+fn to_outcome(move part: Part) -> Outcome {
+    let rows: Vec<LangRow> = []
+    let total = Stats.zero()
+    let total_files = 0u64
+    let generated_files = 0u64
+    let generated_code = 0u64
+    let i = 0u64
+    while i < LANG_COUNT {
+        let b = part.buckets[i]
+        if b.files > 0 {
+            rows.push(LangRow { name: LANGS[i].name.clone(), files: b.files, stats: b.stats })
+            total.add(b.stats)
+            total_files = total_files + b.files
+        }
+        generated_files = generated_files + b.generated_files
+        generated_code = generated_code + b.generated_code
+        i = i + 1
+    }
+    Outcome {
+        rows, files: part.files, errors: part.errors, total_files, total,
+        generated_files, generated_code, binaries: part.binaries,
+    }
+}
+
+fn push_job(mut jobs: Vec<Job>, path: str, leaf: [u8]) {
+    if detect_leaf(leaf) is .Some(id) {
+        jobs.push(Job { path: path.clone(), lang: id })
+        return
+    }
+    let dot = false
+    let i = 0u64
+    while i < leaf.len {
+        if leaf[i] == '.' { dot = true }
+        i = i + 1
+    }
+    if !dot { jobs.push(Job { path: path.clone(), lang: LANG_UNKNOWN }) }
+}
+
+fn load_excludes(root: str, mut globs: Vec<walk.Glob>) needs { std.sys.Fs } {
+    let names = [".kettokeignore", ".tokeignore"]
+    let n = 0u64
+    while n < 2 {
+        let path = std.path.join(root, names[n])
+        let text = try { std.sys.Fs.read_text(path)? } catch { _ => { n = n + 1; continue } }
+        for line in text.lines() {
+            let t = line.trim()
+            if t.is_empty() || t.starts_with("#") { continue }
+            globs.push(walk.Glob.parse(t))
+        }
+        n = n + 1
+    }
+}
+
+pub struct Request {
+    pub roots: Vec<str>,
+    pub excludes: Vec<str>,
+    pub hidden: bool,
+    pub no_ignore: bool,
+    pub workers: u64,
+    pub keep_files: bool,
+    pub mode: DocMode,
+    pub skip_generated: bool,
+}
+
+pub fn collect(move req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
+    let roots = req.roots
+    if roots.len() == 0 { roots.push(".") }
+    let globs: Vec<walk.Glob> = []
+    for pat in req.excludes { globs.push(walk.Glob.parse(pat)) }
+    for root in roots { load_excludes(root, mut globs) }
+    let opts = walk.Options.new(roots)
+    opts.hidden = req.hidden
+    opts.no_ignore = req.no_ignore
+    opts.gitignore = walk.GitIgnorePolicy.RepoOnly
+    opts.sorted = false
+    opts.enter_git = false
+    opts.excludes = globs
+    let global: Option<str> = if req.no_ignore { .None } else { walk.resolve_global_ignore_env() }
+    opts.global_ignore = global
+    let jobs: Vec<Job> = []
+    let errors: Vec<str> = []
+    let walk = walk.Walk.new(opts)
+    loop {
+        let next = walk.next()
+        if next is .None { break }
+        if next is .Some(entry) {
+            if entry.kind is std.sys.FileKind.File {
+                push_job(mut jobs, entry.path, entry.name)
+            }
+        }
+    }
+    for err in walk.errors { errors.push(err.clone()) }
+    let workers = if req.workers == 0 { std.os.cpu_count() } else { req.workers }
+    let capped = if workers > 32 { 32 } else { workers }
+    let part = count_jobs(move jobs, capped, req.keep_files, req.mode, req.skip_generated)
+    for err in move errors { part.errors.push(move err) }
+    to_outcome(move part)
+}

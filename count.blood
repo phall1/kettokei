@@ -1,0 +1,1076 @@
+/// Line classification. Docs are a separate column; `--compat tokei` folds them back.
+namespace kettokei
+
+@derive(Copy, std.Eq)
+pub enum DocMode { Split, Tokei }
+
+@derive(Copy, std.Eq)
+pub struct Stats {
+    pub lines: u64,
+    pub code: u64,
+    pub comments: u64,
+    pub docs: u64,
+    pub blanks: u64,
+    pub bytes: u64,
+    pub max_line: u64,
+}
+
+pub struct Embed { pub lang: u16, pub stats: Stats }
+
+pub struct Tally {
+    pub binary: bool,
+    pub generated: bool,
+    pub lang: u16,
+    pub stats: Stats,
+    pub extra: Vec<Embed>,
+}
+
+pub fn Stats.zero() -> Stats {
+    Stats { lines: 0, code: 0, comments: 0, docs: 0, blanks: 0, bytes: 0, max_line: 0 }
+}
+
+pub fn Stats.add(mut s: Stats, o: Stats) {
+    s.lines = s.lines + o.lines
+    s.code = s.code + o.code
+    s.comments = s.comments + o.comments
+    s.docs = s.docs + o.docs
+    s.blanks = s.blanks + o.blanks
+    s.bytes = s.bytes + o.bytes
+    if o.max_line > s.max_line { s.max_line = o.max_line }
+}
+
+struct Acc {
+    lines: u64,
+    code: u64,
+    comments: u64,
+    docs: u64,
+    blanks: u64,
+    max_line: u64,
+    line_len: u64,
+    saw_code: bool,
+    saw_comment: bool,
+    saw_doc: bool,
+}
+
+fn Acc.new() -> Acc {
+    Acc {
+        lines: 0, code: 0, comments: 0, docs: 0, blanks: 0, max_line: 0, line_len: 0,
+        saw_code: false, saw_comment: false, saw_doc: false,
+    }
+}
+
+fn finish_line(mut a: Acc) {
+    if a.line_len > a.max_line { a.max_line = a.line_len }
+    a.lines = a.lines + 1
+    if a.saw_code { a.code = a.code + 1 }
+    else if a.saw_doc { a.docs = a.docs + 1 }
+    else if a.saw_comment { a.comments = a.comments + 1 }
+    else { a.blanks = a.blanks + 1 }
+    a.line_len = 0
+    a.saw_code = false
+    a.saw_comment = false
+    a.saw_doc = false
+}
+
+fn finish_if_open(mut a: Acc) {
+    if a.line_len > 0 || a.saw_code || a.saw_comment || a.saw_doc { finish_line(mut a) }
+}
+
+fn into_stats(a: Acc, bytes: u64) -> Stats {
+    Stats {
+        lines: a.lines, code: a.code, comments: a.comments, docs: a.docs, blanks: a.blanks,
+        bytes: bytes, max_line: a.max_line,
+    }
+}
+
+fn flagged(flags: u32, bit: u32) -> bool { (flags & bit) != 0u32 }
+
+fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == 11u8 || b == 12u8 }
+
+fn starts_with_at(d: [u8], at: u64, end: u64, lit: str) -> bool {
+    let n = lit.len()
+    if at + n > end { return false }
+    let i = 0u64
+    while i < n {
+        if d[at + i] != lit.byte(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn eq_ignore_at(d: [u8], at: u64, end: u64, lit: str) -> bool {
+    let n = lit.len()
+    if at + n > end { return false }
+    let i = 0u64
+    while i < n {
+        let b = d[at + i]
+        let lo = if b >= 'A' && b <= 'Z' { b | 32u8 } else { b }
+        let w = lit.byte(i)
+        let wl = if w >= 'A' && w <= 'Z' { w | 32u8 } else { w }
+        if lo != wl { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// First offset of `\n` or NUL, or `end`.
+fn find_nl_nul(d: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    if i + 32 <= end {
+        let vz = std.simd.u8x32.splat(0u8)
+        let vn = std.simd.u8x32.splat(10u8)
+        while i + 32 <= end {
+            let v = std.simd.u8x32.load(d, i)
+            let m = ((v == vz) | (v == vn)).bitmask()
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+            i = i + 32
+        }
+    }
+    while i < end {
+        let b = d[i]
+        if b == '\n' || b == 0u8 { return i }
+        i = i + 1
+    }
+    end
+}
+
+fn find_set(d: [u8], from: u64, end: u64, a: u8, b: u8, c: u8, e: u8, f: u8) -> u64 {
+    let i = from
+    if i + 32 <= end {
+        let va = std.simd.u8x32.splat(a)
+        let vb = std.simd.u8x32.splat(b)
+        let vc = std.simd.u8x32.splat(c)
+        let ve = std.simd.u8x32.splat(e)
+        let vf = std.simd.u8x32.splat(f)
+        let vz = std.simd.u8x32.splat(0u8)
+        while i + 32 <= end {
+            let v = std.simd.u8x32.load(d, i)
+            let m = (((v == va) | (v == vb) | (v == vc)) | ((v == ve) | (v == vf) | (v == vz))).bitmask()
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+            i = i + 32
+        }
+    }
+    while i < end {
+        let x = d[i]
+        if x == a || x == b || x == c || x == e || x == f || x == 0u8 { return i }
+        i = i + 1
+    }
+    end
+}
+
+fn account_gap(d: [u8], from: u64, to: u64, mut a: Acc) {
+    let i = from
+    while i < to {
+        let nl = find_nl_nul(d, i, to)
+        let j = i
+        while j < nl {
+            let b = d[j]
+            if b != '\r' {
+                a.line_len = a.line_len + 1
+                if !is_ws(b) { a.saw_code = true }
+            }
+            j = j + 1
+        }
+        if nl < to && d[nl] == '\n' {
+            finish_line(mut a)
+            i = nl + 1
+        } else {
+            i = nl
+        }
+    }
+}
+
+fn consume_rest(d: [u8], from: u64, end: u64, doc: bool, mut a: Acc) -> u64 {
+    if doc { a.saw_doc = true } else { a.saw_comment = true }
+    let i = from
+    while i < end && d[i] != '\n' && d[i] != 0u8 {
+        if d[i] != '\r' { a.line_len = a.line_len + 1 }
+        i = i + 1
+    }
+    i
+}
+
+fn line_is_doc(d: [u8], at: u64, end: u64, mode: DocMode) -> bool {
+    if mode is DocMode.Tokei { return false }
+    at + 2 < end && d[at] == '/' && d[at + 1] == '/' && (d[at + 2] == '/' || d[at + 2] == '!')
+}
+
+const SK_DQ: u8 = 1u8
+const SK_SQ: u8 = 2u8
+const SK_BT: u8 = 3u8
+const SK_TDQ: u8 = 4u8
+const SK_RAW: u8 = 5u8
+const SK_CHAR: u8 = 6u8
+const SK_TSQ: u8 = 7u8
+
+struct Scan {
+    acc: Acc,
+    binary: bool,
+    mode: u8,
+    depth: u64,
+    kind: u8,
+    hashes: u64,
+    doc_str: bool,
+    nest: bool,
+}
+
+fn Scan.plain() -> Scan {
+    Scan { acc: Acc.new(), binary: false, mode: 0, depth: 0, kind: 0, hashes: 0, doc_str: false, nest: false }
+}
+
+fn note_text(mut s: Scan, doc: bool) {
+    if doc { s.acc.saw_doc = true } else { s.acc.saw_code = true }
+}
+
+fn raw_hashes(d: [u8], quote: u64) -> Option<u64> {
+    if quote == 0 { return .None }
+    let i = quote
+    let hashes = 0u64
+    while i > 0 && d[i - 1] == '#' {
+        i = i - 1
+        hashes = hashes + 1
+    }
+    if i == 0 { return .None }
+    let r = d[i - 1]
+    if r != 'r' && r != 'R' { return .None }
+    .Some(hashes)
+}
+
+fn raw_closes(d: [u8], at: u64, end: u64, hashes: u64) -> bool {
+    if at >= end || d[at] != '"' { return false }
+    if at + 1 + hashes > end { return false }
+    let i = 0u64
+    while i < hashes {
+        if d[at + 1 + i] != '#' { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn regex_can_start(prev: u8) -> bool {
+    match prev {
+        '(' | '[' | '{' | '=' | ':' | ',' | ';' | '!' | '&' | '|' | '?' | '+' | '-' | '*' | '%' | '~' | '^' | '<' | '>' | '\n' | 0u8 => true,
+        _ => false,
+    }
+}
+
+fn scan_regex(d: [u8], from: u64, end: u64, mut a: Acc) -> u64 {
+    let i = from
+    let klass = false
+    while i < end {
+        let b = d[i]
+        if b == 0u8 { return i }
+        if b == '\n' { return i }
+        if b != '\r' { a.line_len = a.line_len + 1 }
+        if b == '\\' {
+            i = i + 1
+            if i < end && d[i] != '\n' && d[i] != 0u8 {
+                if d[i] != '\r' { a.line_len = a.line_len + 1 }
+                i = i + 1
+            }
+            continue
+        }
+        if klass {
+            if b == ']' { klass = false }
+            i = i + 1
+            continue
+        }
+        if b == '[' {
+            klass = true
+            i = i + 1
+            continue
+        }
+        if b == '/' { return i + 1 }
+        i = i + 1
+    }
+    end
+}
+
+fn step_block(d: [u8], i: u64, end: u64, mut s: Scan) -> u64 {
+    if i >= end { return end }
+    let b = d[i]
+    if b == 0u8 {
+        s.binary = true
+        return i
+    }
+    if b == '\n' {
+        finish_line(mut s.acc)
+        return i + 1
+    }
+    if b == '\r' { return i + 1 }
+    s.acc.saw_comment = true
+    s.acc.line_len = s.acc.line_len + 1
+    if b == '*' && i + 1 < end && d[i + 1] == '/' {
+        s.depth = s.depth - 1
+        if s.depth == 0 { s.mode = 0 }
+        return i + 2
+    }
+    if s.nest && b == '/' && i + 1 < end && d[i + 1] == '*' {
+        s.depth = s.depth + 1
+        return i + 2
+    }
+    i + 1
+}
+
+fn close_string_at(d: [u8], i: u64, end: u64, s: Scan) -> u64 {
+    if s.kind == SK_RAW { if raw_closes(d, i, end, s.hashes) { return 1 + s.hashes } else { return 0 } }
+    if s.kind == SK_TDQ { if starts_with_at(d, i, end, "\"\"\"") { return 3 } else { return 0 } }
+    if s.kind == SK_TSQ { if starts_with_at(d, i, end, "'''") { return 3 } else { return 0 } }
+    if s.kind == SK_DQ && d[i] == '"' { return 1 }
+    if s.kind == SK_SQ && d[i] == '\'' { return 1 }
+    if s.kind == SK_BT && d[i] == '`' { return 1 }
+    if s.kind == SK_CHAR && (d[i] == '\'' || d[i] == '\n') { return 1 }
+    0
+}
+
+fn step_string(d: [u8], i: u64, end: u64, mut s: Scan) -> u64 {
+    if i >= end { return end }
+    let b = d[i]
+    if b == 0u8 {
+        s.binary = true
+        return i
+    }
+    if b == '\n' {
+        if s.kind == SK_CHAR { s.mode = 0 }
+        finish_line(mut s.acc)
+        return i + 1
+    }
+    if b == '\r' { return i + 1 }
+    note_text(mut s, s.doc_str)
+    let closed = close_string_at(d, i, end, s)
+    if closed > 0 {
+        s.acc.line_len = s.acc.line_len + closed
+        s.mode = 0
+        s.doc_str = false
+        return i + closed
+    }
+    if s.kind != SK_RAW && b == '\\' && i + 1 < end {
+        s.acc.line_len = s.acc.line_len + 1
+        return i + 2
+    }
+    s.acc.line_len = s.acc.line_len + 1
+    i + 1
+}
+
+fn open_string(mut s: Scan, kind: u8, hashes: u64, doc: bool) {
+    s.mode = 2
+    s.kind = kind
+    s.hashes = hashes
+    s.doc_str = doc
+    note_text(mut s, doc)
+}
+
+fn on_dquote(d: [u8], i: u64, end: u64, flags: u32, mode: DocMode, mut s: Scan) -> u64 {
+    if flagged(flags, F_RAW_HASH) {
+        if raw_hashes(d, i) is .Some(h) {
+            open_string(mut s, SK_RAW, h, false)
+            s.acc.line_len = s.acc.line_len + 1
+            return i + 1
+        }
+    }
+    if flagged(flags, F_TRIPLE) || flagged(flags, F_DOC_TRIPLE) {
+        if starts_with_at(d, i, end, "\"\"\"") {
+            let doc = flagged(flags, F_DOC_TRIPLE) && mode is DocMode.Split
+            open_string(mut s, SK_TDQ, 0, doc)
+            s.acc.line_len = s.acc.line_len + 3
+            return i + 3
+        }
+    }
+    open_string(mut s, SK_DQ, 0, false)
+    s.acc.line_len = s.acc.line_len + 1
+    i + 1
+}
+
+fn on_slash(d: [u8], i: u64, end: u64, flags: u32, mode: DocMode, prev: u8, mut s: Scan) -> u64 {
+    if i + 1 < end && d[i + 1] == '/' {
+        let doc = line_is_doc(d, i, end, mode)
+        return consume_rest(d, i + 2, end, doc, mut s.acc)
+    }
+    if i + 1 < end && d[i + 1] == '*' {
+        s.mode = 1
+        s.depth = 1
+        s.nest = flagged(flags, F_NEST)
+        s.acc.saw_comment = true
+        s.acc.line_len = s.acc.line_len + 2
+        return i + 2
+    }
+    if flagged(flags, F_JS_REGEX) && regex_can_start(prev) {
+        s.acc.saw_code = true
+        s.acc.line_len = s.acc.line_len + 1
+        let after = scan_regex(d, i + 1, end, mut s.acc)
+        if after < end && d[after] == 0u8 { s.binary = true }
+        return after
+    }
+    s.acc.saw_code = true
+    s.acc.line_len = s.acc.line_len + 1
+    i + 1
+}
+
+fn step_plain_clike(d: [u8], i: u64, end: u64, flags: u32, mode: DocMode, mut prev: u8, mut s: Scan) -> u64 {
+    let hit = find_set(d, i, end, '\n', '/', '"', '\'', '`')
+    account_gap(d, i, hit, mut s.acc)
+    if hit >= end { return end }
+    let b = d[hit]
+    if b == 0u8 {
+        s.binary = true
+        return hit
+    }
+    if b == '\n' {
+        finish_line(mut s.acc)
+        prev = '\n'
+        return hit + 1
+    }
+    if b == '/' { return on_slash(d, hit, end, flags, mode, prev, mut s) }
+    if b == '"' {
+        prev = '"'
+        return on_dquote(d, hit, end, flags, mode, mut s)
+    }
+    if b == '\'' {
+        prev = '\''
+        if flagged(flags, F_TRIPLE) && starts_with_at(d, hit, end, "'''") {
+            open_string(mut s, SK_TSQ, 0, false)
+            s.acc.line_len = s.acc.line_len + 3
+            return hit + 3
+        }
+        let kind = if flagged(flags, F_BT) || flagged(flags, F_JS_REGEX) { SK_SQ } else { SK_CHAR }
+        open_string(mut s, kind, 0, false)
+        s.acc.line_len = s.acc.line_len + 1
+        return hit + 1
+    }
+    if b == '`' && flagged(flags, F_BT) {
+        prev = '`'
+        open_string(mut s, SK_BT, 0, false)
+        s.acc.line_len = s.acc.line_len + 1
+        return hit + 1
+    }
+    prev = b
+    s.acc.saw_code = true
+    s.acc.line_len = s.acc.line_len + 1
+    hit + 1
+}
+
+fn count_clike(d: [u8], flags: u32, mode: DocMode) -> Acc {
+    let s = Scan.plain()
+    s.nest = flagged(flags, F_NEST)
+    let prev = 0u8
+    let i = 0u64
+    let end = d.len
+    while i < end && !s.binary {
+        if s.mode == 0 { i = step_plain_clike(d, i, end, flags, mode, mut prev, mut s) }
+        else if s.mode == 1 { i = step_block(d, i, end, mut s) }
+        else { i = step_string(d, i, end, mut s) }
+    }
+    finish_if_open(mut s.acc)
+    s.acc
+}
+
+fn on_hash(d: [u8], i: u64, end: u64, flags: u32, mode: DocMode, mut s: Scan) -> u64 {
+    if d[i] == '#' {
+        return consume_rest(d, i + 1, end, false, mut s.acc)
+    }
+    if d[i] == '"' {
+        if (flagged(flags, F_TRIPLE) || flagged(flags, F_DOC_TRIPLE)) && starts_with_at(d, i, end, "\"\"\"") {
+            let doc = flagged(flags, F_DOC_TRIPLE) && mode is DocMode.Split
+            open_string(mut s, SK_TDQ, 0, doc)
+            s.acc.line_len = s.acc.line_len + 3
+            return i + 3
+        }
+        open_string(mut s, SK_DQ, 0, false)
+        s.acc.line_len = s.acc.line_len + 1
+        return i + 1
+    }
+    if d[i] == '\'' {
+        if (flagged(flags, F_TRIPLE) || flagged(flags, F_DOC_TRIPLE)) && starts_with_at(d, i, end, "'''") {
+            let doc = flagged(flags, F_DOC_TRIPLE) && mode is DocMode.Split
+            open_string(mut s, SK_TSQ, 0, doc)
+            s.acc.line_len = s.acc.line_len + 3
+            return i + 3
+        }
+        open_string(mut s, SK_SQ, 0, false)
+        s.acc.line_len = s.acc.line_len + 1
+        return i + 1
+    }
+    i + 1
+}
+
+fn count_hash(d: [u8], flags: u32, mode: DocMode) -> Acc {
+    let s = Scan.plain()
+    let i = 0u64
+    let end = d.len
+    while i < end && !s.binary {
+        if s.mode == 2 {
+            i = step_string(d, i, end, mut s)
+            continue
+        }
+        let hit = find_set(d, i, end, '\n', '#', '"', '\'', 0u8)
+        account_gap(d, i, hit, mut s.acc)
+        if hit >= end { break }
+        if d[hit] == 0u8 {
+            s.binary = true
+            break
+        }
+        if d[hit] == '\n' {
+            finish_line(mut s.acc)
+            i = hit + 1
+            continue
+        }
+        i = on_hash(d, hit, end, flags, mode, mut s)
+    }
+    finish_if_open(mut s.acc)
+    s.acc
+}
+
+fn count_data(d: [u8]) -> Acc {
+    let a = Acc.new()
+    let i = 0u64
+    let end = d.len
+    while i < end {
+        let nl = find_nl_nul(d, i, end)
+        if nl < end && d[nl] == 0u8 {
+            a.lines = 0
+            return a
+        }
+        let j = i
+        let code = false
+        while j < nl {
+            let b = d[j]
+            if b != '\r' {
+                a.line_len = a.line_len + 1
+                if !is_ws(b) { code = true }
+            }
+            j = j + 1
+        }
+        if code { a.saw_code = true }
+        if nl < end && d[nl] == '\n' {
+            finish_line(mut a)
+            i = nl + 1
+        } else {
+            i = nl
+        }
+    }
+    finish_if_open(mut a)
+    a
+}
+
+fn longest_at(d: [u8], at: u64, end: u64, lo: u16, hi: u16, step: u16) -> u16 {
+    let best = hi
+    let best_len = 0u64
+    let i = lo.to_u64()
+    let stop = hi.to_u64()
+    let jump = step.to_u64()
+    while i < stop {
+        let lit = DELIM[i]
+        let n = lit.len()
+        if n > best_len && starts_with_at(d, at, end, lit) {
+            best = i.to_u16()
+            best_len = n
+        }
+        i = i + jump
+    }
+    best
+}
+
+struct Gen {
+    acc: Acc,
+    binary: bool,
+    mode: u8,
+    depth: u64,
+    end_at: u16,
+    verbatim: bool,
+    doc_str: bool,
+    nest: bool,
+}
+
+fn gen_block_end(d: [u8], i: u64, end: u64, g: Gen) -> u64 {
+    let lit = DELIM[g.end_at.to_u64()]
+    if starts_with_at(d, i, end, lit) { lit.len() } else { 0 }
+}
+
+fn step_gen_block(d: [u8], i: u64, end: u64, lang: Lang, mut g: Gen) -> u64 {
+    if i >= end { return end }
+    let b = d[i]
+    if b == 0u8 {
+        g.binary = true
+        return i
+    }
+    if b == '\n' {
+        finish_line(mut g.acc)
+        return i + 1
+    }
+    if b == '\r' { return i + 1 }
+    g.acc.saw_comment = true
+    let closed = gen_block_end(d, i, end, g)
+    if closed > 0 {
+        g.acc.line_len = g.acc.line_len + closed
+        g.depth = g.depth - 1
+        if g.depth == 0 { g.mode = 0 }
+        return i + closed
+    }
+    if g.nest {
+        let open = longest_at(d, i, end, lang.blocks.lo, lang.blocks.hi, 2)
+        if open < lang.blocks.hi {
+            let n = DELIM[open.to_u64()].len()
+            g.depth = g.depth + 1
+            g.acc.line_len = g.acc.line_len + n
+            return i + n
+        }
+    }
+    g.acc.line_len = g.acc.line_len + 1
+    i + 1
+}
+
+fn step_gen_string(d: [u8], i: u64, end: u64, mut g: Gen) -> u64 {
+    if i >= end { return end }
+    let b = d[i]
+    if b == 0u8 {
+        g.binary = true
+        return i
+    }
+    if b == '\n' {
+        finish_line(mut g.acc)
+        return i + 1
+    }
+    if b == '\r' { return i + 1 }
+    if g.doc_str { g.acc.saw_doc = true } else { g.acc.saw_code = true }
+    let lit = DELIM[g.end_at.to_u64()]
+    if starts_with_at(d, i, end, lit) {
+        g.acc.line_len = g.acc.line_len + lit.len()
+        g.mode = 0
+        g.doc_str = false
+        return i + lit.len()
+    }
+    if !g.verbatim && b == '\\' && i + 1 < end {
+        g.acc.line_len = g.acc.line_len + 1
+        return i + 2
+    }
+    g.acc.line_len = g.acc.line_len + 1
+    i + 1
+}
+
+fn open_gen_string(d: [u8], i: u64, end: u64, start: u16, stop: u16, verbatim: bool, doc: bool, mut g: Gen) -> u64 {
+    let n = DELIM[start.to_u64()].len()
+    g.mode = 2
+    g.end_at = stop
+    g.verbatim = verbatim
+    g.doc_str = doc
+    if doc { g.acc.saw_doc = true } else { g.acc.saw_code = true }
+    g.acc.line_len = g.acc.line_len + n
+    i + n
+}
+
+fn step_gen_plain(d: [u8], i: u64, end: u64, lang: Lang, mode: DocMode, mut g: Gen) -> u64 {
+    if i >= end { return end }
+    let b = d[i]
+    if b == 0u8 {
+        g.binary = true
+        return i
+    }
+    if b == '\n' {
+        finish_line(mut g.acc)
+        return i + 1
+    }
+    if b == '\r' { return i + 1 }
+    if is_ws(b) {
+        g.acc.line_len = g.acc.line_len + 1
+        return i + 1
+    }
+    let line = longest_at(d, i, end, lang.lines.lo, lang.lines.hi, 1)
+    if line < lang.lines.hi {
+        let n = DELIM[line.to_u64()].len()
+        let doc = line_is_doc(d, i, end, mode)
+        return consume_rest(d, i + n, end, doc, mut g.acc)
+    }
+    let block = longest_at(d, i, end, lang.blocks.lo, lang.blocks.hi, 2)
+    if block < lang.blocks.hi {
+        let n = DELIM[block.to_u64()].len()
+        g.mode = 1
+        g.depth = 1
+        g.nest = flagged(lang.flags, F_NEST)
+        g.end_at = (block.to_u64() + 1).to_u16()
+        g.acc.saw_comment = true
+        g.acc.line_len = g.acc.line_len + n
+        return i + n
+    }
+    let docs = if mode is DocMode.Split { longest_at(d, i, end, lang.docs.lo, lang.docs.hi, 2) } else { lang.docs.hi }
+    if docs < lang.docs.hi {
+        return open_gen_string(d, i, end, docs, (docs.to_u64() + 1).to_u16(), false, true, mut g)
+    }
+    let verb = longest_at(d, i, end, lang.verbatim.lo, lang.verbatim.hi, 2)
+    if verb < lang.verbatim.hi {
+        return open_gen_string(d, i, end, verb, (verb.to_u64() + 1).to_u16(), true, false, mut g)
+    }
+    let quote = longest_at(d, i, end, lang.quotes.lo, lang.quotes.hi, 2)
+    if quote < lang.quotes.hi {
+        return open_gen_string(d, i, end, quote, (quote.to_u64() + 1).to_u16(), false, false, mut g)
+    }
+    g.acc.saw_code = true
+    g.acc.line_len = g.acc.line_len + 1
+    i + 1
+}
+
+fn count_generic(d: [u8], lang: Lang, mode: DocMode) -> Acc {
+    let g = Gen {
+        acc: Acc.new(), binary: false, mode: 0, depth: 0, end_at: 0, verbatim: false, doc_str: false, nest: false,
+    }
+    let i = 0u64
+    let end = d.len
+    while i < end && !g.binary {
+        if g.mode == 0 { i = step_gen_plain(d, i, end, lang, mode, mut g) }
+        else if g.mode == 1 { i = step_gen_block(d, i, end, lang, mut g) }
+        else { i = step_gen_string(d, i, end, mut g) }
+    }
+    finish_if_open(mut g.acc)
+    g.acc
+}
+
+fn skip_shebang(d: [u8], mut a: Acc) -> u64 {
+    if d.len >= 2 && d[0] == '#' && d[1] == '!' {
+        return consume_rest(d, 2, d.len, false, mut a)
+    }
+    0
+}
+
+fn ascii_lower_has(d: [u8], limit: u64, needle: str) -> bool {
+    let n = needle.len()
+    if n == 0 || limit < n { return false }
+    let last = limit - n
+    let i = 0u64
+    while i <= last {
+        if eq_ignore_at(d, i, limit, needle) { return true }
+        i = i + 1
+    }
+    false
+}
+
+pub fn is_generated(d: [u8]) -> bool {
+    let limit = if d.len < 1024 { d.len } else { 1024 }
+    ascii_lower_has(d, limit, "@generated")
+        || ascii_lower_has(d, limit, "do not edit")
+        || ascii_lower_has(d, limit, "code generated")
+        || ascii_lower_has(d, limit, "auto-generated")
+        || ascii_lower_has(d, limit, "autogenerated")
+        || ascii_lower_has(d, limit, "generated by")
+}
+
+fn minified(s: Stats) -> bool { s.max_line >= 2000 && s.lines <= 20 && s.code > 0 }
+
+pub fn lang_named(name: str) -> Option<u16> {
+    let i = 0u64
+    while i < LANG_COUNT {
+        if LANGS[i].name == name { return .Some(i.to_u16()) }
+        i = i + 1
+    }
+    .None
+}
+
+fn fence_lang(info: str) -> Option<u16> {
+    let tok = info.trim()
+    if tok.is_empty() { return .None }
+    let cut = tok.len()
+    let i = 0u64
+    while i < tok.len() {
+        let b = tok.byte(i)
+        if b == ' ' || b == '\t' || b == ',' {
+            cut = i
+            break
+        }
+        i = i + 1
+    }
+    let word = tok[0..cut]
+    let j = 0u64
+    while j < LANG_COUNT {
+        let lang = LANGS[j]
+        if std.bytes.eq_ignore_ascii_case(word, 0, word.len(), lang.name) { return .Some(j.to_u16()) }
+        if csv_has(lang.exts, word) { return .Some(j.to_u16()) }
+        j = j + 1
+    }
+    .None
+}
+
+fn csv_has(csv: str, token: str) -> bool {
+    let s = 0u64
+    let i = 0u64
+    let n = csv.len()
+    while i <= n {
+        if i == n || csv.byte(i) == ',' {
+            if i > s && std.bytes.eq_ignore_ascii_case(csv, s, i, token) { return true }
+            s = i + 1
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn line_end(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len && d[i] != '\n' { i = i + 1 }
+    i
+}
+
+fn trim_start_at(d: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    let spaces = 0u64
+    while i < to && d[i] == ' ' && spaces < 3 {
+        i = i + 1
+        spaces = spaces + 1
+    }
+    i
+}
+
+fn fence_marker(d: [u8], at: u64, to: u64) -> u8 {
+    if at >= to { return 0 }
+    let b = d[at]
+    if b != '`' && b != '~' { return 0 }
+    let n = 0u64
+    while at + n < to && d[at + n] == b { n = n + 1 }
+    if n >= 3 { b } else { 0 }
+}
+
+fn count_fenced(d: [u8], mode: DocMode, mut extra: Vec<Embed>) -> Acc {
+    let a = Acc.new()
+    let i = 0u64
+    let end = d.len
+    while i < end {
+        let nl = line_end(d, i)
+        let body = trim_start_at(d, i, nl)
+        let mark = fence_marker(d, body, nl)
+        if mark == 0 {
+            let j = i
+            let code = false
+            while j < nl {
+                if d[j] != '\r' && !is_ws(d[j]) { code = true }
+                if d[j] != '\r' { a.line_len = a.line_len + 1 }
+                j = j + 1
+            }
+            if code { a.saw_comment = true }
+            if nl < end {
+                finish_line(mut a)
+                i = nl + 1
+            } else {
+                i = nl
+            }
+            continue
+        }
+        a.saw_comment = true
+        let info_at = body
+        while info_at < nl && d[info_at] == mark { info_at = info_at + 1 }
+        let info = ""
+        if info_at < nl {
+            let raw = std.text.from_utf8_slice(d[info_at..nl]) ?? ""
+            info = raw.trim()
+        }
+        if nl < end {
+            finish_line(mut a)
+            i = nl + 1
+        } else {
+            break
+        }
+        let close = i
+        while close < end {
+            let cnl = line_end(d, close)
+            let cbody = trim_start_at(d, close, cnl)
+            if fence_marker(d, cbody, cnl) == mark { break }
+            close = if cnl < end { cnl + 1 } else { cnl }
+        }
+        let inner_end = close
+        if fence_lang(info) is .Some(id) {
+            let inner = tally_inner(d[i..inner_end], id, mode, false)
+            if !inner.binary { extra.push(Embed { lang: id, stats: inner.stats }) }
+        } else {
+            let k = i
+            while k < inner_end {
+                let knl = line_end(d, k)
+                let any = false
+                let p = k
+                while p < knl {
+                    if d[p] != '\r' && !is_ws(d[p]) { any = true }
+                    p = p + 1
+                }
+                if any {
+                    a.comments = a.comments + 1
+                    a.lines = a.lines + 1
+                } else if knl > k {
+                    a.blanks = a.blanks + 1
+                    a.lines = a.lines + 1
+                }
+                k = if knl < inner_end { knl + 1 } else { inner_end }
+            }
+        }
+        if close < end {
+            let cnl = line_end(d, close)
+            a.saw_comment = true
+            a.line_len = 3
+            if cnl < end {
+                finish_line(mut a)
+                i = cnl + 1
+            } else {
+                i = cnl
+            }
+        } else {
+            i = close
+        }
+    }
+    finish_if_open(mut a)
+    a
+}
+
+fn tag_is(d: [u8], at: u64, end: u64, name: str) -> bool {
+    if !eq_ignore_at(d, at, end, name) { return false }
+    let n = at + name.len()
+    if n >= end { return true }
+    let b = d[n]
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '>' || b == '/'
+}
+
+fn find_ci(d: [u8], from: u64, end: u64, lit: str) -> u64 {
+    let n = lit.len()
+    if n == 0 || from >= end { return end }
+    let i = from
+    let last = end - n
+    while i <= last {
+        if eq_ignore_at(d, i, end, lit) { return i }
+        i = i + 1
+    }
+    end
+}
+
+fn count_markup(d: [u8], mode: DocMode, mut extra: Vec<Embed>) -> Acc {
+    let a = Acc.new()
+    let i = 0u64
+    let end = d.len
+    while i < end {
+        if d[i] == 0u8 {
+            a.lines = 0
+            return a
+        }
+        if d[i] == '\n' {
+            finish_line(mut a)
+            i = i + 1
+            continue
+        }
+        if d[i] == '\r' {
+            i = i + 1
+            continue
+        }
+        if starts_with_at(d, i, end, "<!--") {
+            a.saw_comment = true
+            let close = find_ci(d, i + 4, end, "-->")
+            let j = i
+            while j < close && j < end {
+                if d[j] == '\n' {
+                    finish_line(mut a)
+                    a.saw_comment = true
+                }
+                else if d[j] != '\r' { a.line_len = a.line_len + 1 }
+                j = j + 1
+            }
+            i = if close < end { close + 3 } else { end }
+            continue
+        }
+        let script = d[i] == '<' && tag_is(d, i + 1, end, "script")
+        let style = d[i] == '<' && tag_is(d, i + 1, end, "style")
+        if script || style {
+            let gt = i
+            while gt < end && d[gt] != '>' && d[gt] != '\n' { gt = gt + 1 }
+            a.saw_code = true
+            a.line_len = a.line_len + (gt - i)
+            if gt < end && d[gt] == '>' {
+                a.line_len = a.line_len + 1
+                i = gt + 1
+            } else {
+                i = gt
+                continue
+            }
+            let closer = if script { "</script" } else { "</style" }
+            let stop = find_ci(d, i, end, closer)
+            let name = if script { "JavaScript" } else { "CSS" }
+            if lang_named(name) is .Some(id) {
+                let inner = tally_inner(d[i..stop], id, mode, false)
+                if !inner.binary { extra.push(Embed { lang: id, stats: inner.stats }) }
+            }
+            i = stop
+            continue
+        }
+        a.saw_code = true
+        a.line_len = a.line_len + 1
+        i = i + 1
+    }
+    finish_if_open(mut a)
+    a
+}
+
+fn scan_acc(d: [u8], lang: Lang, mode: DocMode) -> Acc {
+    let family = lang.family
+    if family is Family.Data { return count_data(d) }
+    if family is Family.CLike { return count_clike(d, lang.flags, mode) }
+    if family is Family.Hash { return count_hash(d, lang.flags, mode) }
+    count_generic(d, lang, mode)
+}
+
+fn contains_nul(d: [u8]) -> bool {
+    let i = 0u64
+    while i < d.len {
+        let hit = find_nl_nul(d, i, d.len)
+        if hit >= d.len { return false }
+        if d[hit] == 0u8 { return true }
+        i = hit + 1
+    }
+    false
+}
+
+fn tally_inner(d: [u8], lang: u16, mode: DocMode, embed: bool) -> Tally {
+    let spec = LANGS[lang.to_u64()]
+    let extra: Vec<Embed> = []
+    if d.len == 0 {
+        return Tally { binary: false, generated: false, lang, stats: Stats.zero(), extra }
+    }
+    if contains_nul(d) {
+        return Tally { binary: true, generated: false, lang, stats: Stats.zero(), extra }
+    }
+    let a = Acc.new()
+    let start = skip_shebang(d, mut a)
+    if start < d.len && d[start] == 0u8 {
+        return Tally { binary: true, generated: false, lang, stats: Stats.zero(), extra }
+    }
+    let rest = d[start..]
+    if spec.family is Family.Literate && embed && flagged(spec.flags, F_FENCE) {
+        let fenced = count_fenced(rest, mode, mut extra)
+        fenced.lines = fenced.lines + a.lines
+        fenced.comments = fenced.comments + a.comments
+        if a.max_line > fenced.max_line { fenced.max_line = a.max_line }
+        let stats = into_stats(fenced, d.len)
+        let generated = is_generated(d) || minified(stats)
+        return Tally { binary: false, generated, lang, stats, extra }
+    }
+    if spec.family is Family.Literate {
+        let prose = count_data(rest)
+        let comments = prose.code + a.comments
+        let stats = Stats {
+            lines: prose.lines + a.lines, code: 0, comments: comments, docs: 0,
+            blanks: prose.blanks, bytes: d.len, max_line: prose.max_line,
+        }
+        return Tally { binary: false, generated: is_generated(d), lang, stats, extra }
+    }
+    if spec.family is Family.Markup && embed {
+        let marked = count_markup(rest, mode, mut extra)
+        marked.lines = marked.lines + a.lines
+        marked.comments = marked.comments + a.comments
+        let stats = into_stats(marked, d.len)
+        return Tally { binary: false, generated: is_generated(d) || minified(stats), lang, stats, extra }
+    }
+    let body = scan_acc(rest, spec, mode)
+    if rest.len > 0 && body.lines == 0 && rest[0] == 0u8 {
+        return Tally { binary: true, generated: false, lang, stats: Stats.zero(), extra }
+    }
+    body.lines = body.lines + a.lines
+    body.comments = body.comments + a.comments
+    if a.max_line > body.max_line { body.max_line = a.max_line }
+    let stats = into_stats(body, d.len)
+    let generated = is_generated(d) || minified(stats)
+    Tally { binary: false, generated, lang, stats, extra }
+}
+
+/// Counts `data` as `lang`. A NUL byte marks the file binary and leaves stats at zero.
+pub fn tally(data: [u8], lang: u16, mode: DocMode) -> Tally {
+    tally_inner(data, lang, mode, true)
+}

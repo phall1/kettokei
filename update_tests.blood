@@ -1,0 +1,15 @@
+namespace kettokei
+
+test "a newer patch is newer" {
+    let local = parse_version("0.1.0") ?? Ver { major: 0, minor: 0, patch: 0 }
+    let remote = parse_version("v0.1.1") ?? Ver { major: 0, minor: 0, patch: 0 }
+    assert version_is_newer(remote, local)
+    assert !version_is_newer(local, remote)
+    assert !version_is_newer(local, local)
+}
+
+test "minor beats patch" {
+    let local = parse_version("0.1.9") ?? Ver { major: 0, minor: 0, patch: 0 }
+    let remote = parse_version("0.2.0") ?? Ver { major: 0, minor: 0, patch: 0 }
+    assert version_is_newer(remote, local)
+}
