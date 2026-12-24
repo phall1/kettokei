@@ -5,7 +5,7 @@ A code counter in the spirit of [tokei](https://github.com/XAMPPRocky/tokei), wr
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/phall1/kettokei/v0.1.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/phall1/kettokei/main/install.sh | sh
 ```
 
 The script downloads the latest release, checks `SHA256SUMS.txt`, and installs to `~/.local/bin`. Set `KETTOKEI_PREFIX` to install somewhere else.

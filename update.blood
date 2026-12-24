@@ -27,13 +27,15 @@ fn asset_name(platform: str, version: str) -> str {
     "kettokei-${version}-${platform}"
 }
 
-fn platform() -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let out = std.sys.Process.run(std.sys.argv_command(["uname", "-sm"]))?
-    let s = out.stdout.trim()
-    if s == "Linux x86_64" { return "linux-x86_64" }
-    if s == "Linux aarch64" { return "linux-arm64" }
-    if s == "Darwin arm64" { return "macos-arm64" }
-    if s == "Darwin x86_64" { return "macos-x86_64" }
+pub fn release_host() -> str {
+    if std.os.linux() {
+        if std.os.host_cpu() is std.os.CpuArch.X86_64 { return "linux-x86_64" }
+        if std.os.host_cpu() is std.os.CpuArch.Aarch64 { return "linux-arm64" }
+    }
+    if std.os.macos() {
+        if std.os.host_cpu() is std.os.CpuArch.Aarch64 { return "macos-arm64" }
+        if std.os.host_cpu() is std.os.CpuArch.X86_64 { return "macos-x86_64" }
+    }
     ""
 }
 
@@ -67,12 +69,7 @@ fn expected_sha(sums: str, name: str) -> Option<str> {
 }
 
 pub fn run_update(check_only: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
-    let host = try { platform()? } catch {
-        _ => {
-            std.sys.Stdio.eprintln("kettokei: could not run uname")
-            return 1
-        },
-    }
+    let host = release_host()
     if host.is_empty() {
         std.sys.Stdio.eprintln("kettokei: no build for this platform yet")
         return 1

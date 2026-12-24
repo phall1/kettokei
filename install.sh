@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install or update kettokei. Verifies the GitHub release checksum before replacing anything.
-#   curl -fsSL https://raw.githubusercontent.com/phall1/kettokei/v0.1.0/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/phall1/kettokei/main/install.sh | sh
 set -eu
 
 repo="${KETTOKEI_REPO:-phall1/kettokei}"

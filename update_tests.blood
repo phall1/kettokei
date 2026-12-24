@@ -8,6 +8,11 @@ test "a newer patch is newer" {
     assert !version_is_newer(local, local)
 }
 
+test "this host maps to a release name" {
+    let host = release_host()
+    assert host == "linux-x86_64" || host == "linux-arm64" || host == "macos-arm64" || host == "macos-x86_64"
+}
+
 test "minor beats patch" {
     let local = parse_version("0.1.9") ?? Ver { major: 0, minor: 0, patch: 0 }
     let remote = parse_version("0.2.0") ?? Ver { major: 0, minor: 0, patch: 0 }
