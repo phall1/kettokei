@@ -1,5 +1,5 @@
 namespace kettokei
 
-pub const VERSION: str = "0.1.2"
+pub const VERSION: str = "0.1.3"
 pub const REPO: str = "phall1/kettokei"
 pub const LANG_UNKNOWN: u16 = 65535u16

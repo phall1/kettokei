@@ -8,6 +8,20 @@ test "a newer patch is newer" {
     assert !version_is_newer(local, local)
 }
 
+test "a sha256sum line yields the digest" {
+    let sums = "5338b763137f0eab2d8f0c3f32f763bd0aa0254da838da8c70d6f7da025a2681  kettokei-0.1.2-linux-x86_64\n"
+    let got = expected_sha(sums, "kettokei-0.1.2-linux-x86_64") ?? ""
+    assert got == "5338b763137f0eab2d8f0c3f32f763bd0aa0254da838da8c70d6f7da025a2681"
+}
+
+test "sha256sum of a file matches the tool" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.write_text("/tmp/kettokei-sha-probe.txt", "hi\n")?
+        let got = sha256_of("/tmp/kettokei-sha-probe.txt")?
+        assert got == "98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4"
+    }
+}
+
 test "this host maps to a release name" {
     let host = release_host()
     assert host == "linux-x86_64" || host == "linux-arm64" || host == "macos-arm64" || host == "macos-x86_64"

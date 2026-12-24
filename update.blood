@@ -49,8 +49,14 @@ fn read_latest_tag(json_path: str) -> str needs { std.sys.Fs } fails { std.sys.I
     cur.field("tag_name").as_str()?
 }
 
+fn run_captured(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.Process.run(cmd)?
+}
+
 fn sha256_of(path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let out = std.sys.Process.run(std.sys.argv_command(["sha256sum", path.clone()]))?
+    let out = run_captured("sha256sum", [path.clone()])?
     let line = out.stdout.trim()
     let cut = 0u64
     while cut < line.len() && line.byte(cut) != ' ' { cut = cut + 1 }
@@ -74,7 +80,7 @@ pub fn run_update(check_only: bool) -> u8 needs { std.sys.Fs, std.sys.Process, s
         std.sys.Stdio.eprintln("kettokei: no build for this platform yet")
         return 1
     }
-    let tmp = try { std.sys.Process.run(std.sys.argv_command(["mktemp", "-d"]))? } catch {
+    let tmp = try { run_captured("mktemp", ["-d"])? } catch {
         _ => {
             std.sys.Stdio.eprintln("kettokei: mktemp failed")
             return 1
