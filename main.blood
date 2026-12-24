@@ -121,6 +121,13 @@ fn execute(move c: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
     if c.languages {
         return write_out(list_languages())
     }
+    let sort = SortKey.Code
+    if c.sort is .Some(s) {
+        if parse_sort(s) is .Some(k) { sort = k } else {
+            std.sys.Stdio.eprintln("kettokei: invalid --sort '$s'; expected code, files, lines, comments, docs, blanks, bytes, or name")
+            return 2
+        }
+    }
     let started = std.sys.Clock.now()
     let mode = if c.compat { DocMode.Tokei } else { DocMode.Split }
     let workers = if c.threads == 0 { std.os.cpu_count() } else { c.threads }
@@ -135,11 +142,8 @@ fn execute(move c: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         skip_generated: c.no_generated,
     }
     let outcome = collect(move req)
-    for err in outcome.errors { std.sys.Stdio.eprintln("kettokei: $err") }
-    let sort = match c.sort {
-        .Some(s) => parse_sort(s) ?? SortKey.Code,
-        .None => SortKey.Code,
-    }
+    let failed = outcome.errors.len() > 0
+    for err in outcome.errors { std.sys.Stdio.eprintln("kettokei: $err: could not be read") }
     let rows = filter_rows(move outcome.rows, c.types)
     let total_files = 0u64
     let total = Stats.zero()
@@ -157,8 +161,8 @@ fn execute(move c: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         brief: c.brief,
         elapsed_ms: elapsed,
         workers: if workers > 32 { 32 } else { workers },
-        generated_files: outcome.generated_files,
-        generated_code: outcome.generated_code,
+        generated_files: if c.types.len() == 0 { outcome.generated_files } else { 0 },
+        generated_code: if c.types.len() == 0 { outcome.generated_code } else { 0 },
         skipped_generated: c.no_generated,
     }
     let out = std.bytes.Bytes.new()
@@ -169,7 +173,9 @@ fn execute(move c: Cli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
     if c.verbose && outcome.binaries > 0 {
         std.sys.Stdio.eprintln("kettokei: skipped ${outcome.binaries} binary files")
     }
-    write_out_bytes(out.view_of())
+    if failed && total_files == 0 && !c.json && !c.csv && !c.md { return 2 }
+    let code = write_out_bytes(out.view_of())
+    if failed { 2 } else { code }
 }
 
 fn write_out(s: str) -> u8 needs { std.sys.Stdio } { write_out_bytes(s) }
